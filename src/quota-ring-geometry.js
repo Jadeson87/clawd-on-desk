@@ -31,11 +31,19 @@ const RING_PROVIDERS = [
   { key: "codexQuota", outer: ["codexFiveHour"], inner: ["codexWeekly"] },
 ];
 
+// The tailored pet widget uses this narrow view. The Dashboard can continue
+// to expose every provider, while the always-on ring stays a single, calm
+// general Codex/GPT remaining-percent indicator (never Spark).
+const CODEX_RING_PROVIDER_KEYS = Object.freeze(["codexQuota"]);
+
 // Layout constants in CSS px (scaled by textScale by the caller, exactly like
 // the HUD). Kept in sync with quota-ring.html.
 const COIN_SIZE = 26; // outer ring diameter
 const COIN_GAP = 10; // vertical gap between stacked coins
-const READOUT_W = 44; // "%" + window/source column, outer side of each coin
+// The compact Codex ring adds a localized reset line (for example,
+// "7d · D-6 · 13:47") below the remaining percentage. Keep this in lockstep
+// with .readout in quota-ring.html so the transparent window never clips it.
+const READOUT_W = 112; // percent + semantic reset/status line, outer side of each coin
 const COIN_READOUT_GAP = 6; // gap between coin and its readout
 const CLUSTER_PAD = 6; // inner padding around the cluster content
 const OVERFLOW_GAP = 8;
@@ -118,15 +126,35 @@ function providerHasDrawableQuota(source, def) {
 }
 
 // Total coins a snapshot draws: one per (source, provider-with-quota).
-function countQuotaCoins(snapshot, showQuota) {
+function getProviderDefs(providerKeys) {
+  if (!Array.isArray(providerKeys) || providerKeys.length === 0) return RING_PROVIDERS;
+  const allowed = new Set(providerKeys);
+  return RING_PROVIDERS.filter((def) => allowed.has(def.key));
+}
+
+function countQuotaCoins(snapshot, showQuota, options = {}) {
   if (showQuota === false) return 0;
   const sources = snapshot && Array.isArray(snapshot.accountQuota) ? snapshot.accountQuota : [];
+  const providers = getProviderDefs(options.providerKeys);
   let count = 0;
   for (const source of sources) {
     if (!source || typeof source !== "object") continue;
-    for (const def of RING_PROVIDERS) {
+    for (const def of providers) {
       if (providerHasDrawableQuota(source, def)) count += 1;
     }
+  }
+  // During the initial App Server handshake there may be no cached quota yet.
+  // Reserve one Codex row so the renderer can show "—% · Codex connecting"
+  // without fabricating a percentage. The caller must opt in explicitly; the
+  // Dashboard and legacy multi-provider geometry stay unchanged.
+  const status = options.quotaStatus && typeof options.quotaStatus === "object"
+    ? String(options.quotaStatus.state || "").toLowerCase()
+    : "";
+  if (count === 0
+      && options.showPlaceholder === true
+      && providers.some((def) => def.key === "codexQuota")
+      && (status === "starting" || status === "connecting" || !status)) {
+    return 1;
   }
   return count;
 }
@@ -257,6 +285,8 @@ function computeQuotaRingBounds({
 
 module.exports = {
   RING_PROVIDERS,
+  CODEX_RING_PROVIDER_KEYS,
+  getProviderDefs,
   countQuotaCoins,
   formatWindowLabel,
   quotaSeverity,

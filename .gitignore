@@ -66,6 +66,7 @@ docs/**
 !docs/releases/release-v0.13.0.md
 !docs/releases/release-v0.14.0.md
 !docs/releases/release-v0.15.0.md
+!docs/releases/release-v0.15.0-codex.1.md
 
 # Temp files from testing
 .tmp_*

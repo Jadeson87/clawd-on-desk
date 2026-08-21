@@ -12,6 +12,7 @@ const {
   getHudWidthScale,
   computeHudOuterWidth,
   evaluateBaseEligible,
+  evaluateQuotaRingVisible,
   evaluateShouldShow,
   countQuotaCoins,
   pointInExpandedRect,
@@ -574,6 +575,66 @@ describe("session HUD auto-hide helpers", () => {
     assert.strictEqual(pointInHotZone({ x: 100, y: 110 }, zone), true); // hud
     assert.strictEqual(pointInHotZone({ x: 40, y: 90 }, zone), true); // gap covered by pad expansion
     assert.strictEqual(pointInHotZone({ x: 500, y: 500 }, zone), false);
+  });
+});
+
+describe("always-on general Codex quota ring", () => {
+  const quota = (provider) => ({
+    sessions: [],
+    accountQuota: [{
+      [provider]: {
+        group: { codexWeekly: { usedPercent: 23, resetAt: Date.now() + 3600000 } },
+        updatedAt: 1,
+      },
+    }],
+  });
+
+  it("filters the pet ring to general Codex and never Spark", () => {
+    assert.strictEqual(countQuotaCoins(quota("codexQuota"), true, {
+      providerKeys: ["codexQuota"],
+    }), 1);
+    assert.strictEqual(countQuotaCoins(quota("codexSparkQuota"), true, {
+      providerKeys: ["codexQuota"],
+    }), 0);
+  });
+
+  it("stays visible without a click when the pet is visible", () => {
+    assert.strictEqual(evaluateQuotaRingVisible({
+      snapshot: quota("codexQuota"),
+      petHidden: false,
+      miniMode: false,
+      miniTransitioning: false,
+      showQuota: true,
+      providerKeys: ["codexQuota"],
+    }), true);
+    assert.strictEqual(evaluateQuotaRingVisible({
+      snapshot: quota("codexQuota"),
+      petHidden: true,
+      showQuota: true,
+      providerKeys: ["codexQuota"],
+    }), false);
+  });
+
+  it("shows the compact placeholder only while the local App Server is starting", () => {
+    const empty = { sessions: [], accountQuota: [] };
+    assert.strictEqual(evaluateQuotaRingVisible({
+      snapshot: empty,
+      petHidden: false,
+      miniMode: false,
+      miniTransitioning: false,
+      showQuota: true,
+      providerKeys: ["codexQuota"],
+      quotaStatus: { state: "starting", lastSuccessAt: null, lastSeenAt: 1000 },
+    }), true);
+    assert.strictEqual(evaluateQuotaRingVisible({
+      snapshot: empty,
+      petHidden: false,
+      miniMode: false,
+      miniTransitioning: false,
+      showQuota: true,
+      providerKeys: ["codexQuota"],
+      quotaStatus: { state: "offline", lastSuccessAt: null, lastSeenAt: 1000 },
+    }), false);
   });
 });
 

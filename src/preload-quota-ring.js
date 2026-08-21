@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld("quotaRingAPI", {
   // Clicking a coin (or the "+N" overflow) opens the Dashboard, which owns the
   // full per-source detail. Reuses the HUD's existing channel/handler.
   openDashboard: () => ipcRenderer.send("session-hud:open-dashboard"),
+  // Boundary refresh is display-only and best effort; the normal two-minute
+  // App Server poll remains the fallback when this channel is unavailable.
+  refreshQuota: () => ipcRenderer.send("quota-ring:refresh"),
   onSnapshot: (cb) => {
     if (typeof cb !== "function") return () => {};
     snapshotListeners.add(cb);

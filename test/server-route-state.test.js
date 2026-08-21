@@ -1052,6 +1052,47 @@ describe("server-route-state POST", () => {
     assert.strictEqual(metadataCalls.length, 0);
   });
 
+  it("gates only local Codex quota telemetry when App Server is authoritative", async () => {
+    const res = await callStatePost(JSON.stringify({
+      state: "idle",
+      metadata_only: true,
+      session_id: "codex:abc",
+      agent_id: "codex",
+      codex_quota: { codexWeekly: { usedPercent: 43, resetAt: 1784256370000 } },
+      codex_spark_quota: { codexWeekly: { usedPercent: 7, resetAt: 1784256370000 } },
+    }), {
+      ctx: { ignoreCodexQuotaTelemetry: true },
+    });
+
+    assert.strictEqual(res.statusCode, 204);
+    assert.deepStrictEqual(res.calls.updateAccountQuota, []);
+  });
+
+  it("keeps remote Codex and Spark Dashboard telemetry outside the local gate", async () => {
+    const res = await callStatePost(JSON.stringify({
+      state: "idle",
+      metadata_only: true,
+      session_id: "codex:abc",
+      agent_id: "codex",
+      host: "spoofed-host",
+      codex_quota: { codexWeekly: { usedPercent: 43, resetAt: 1784256370000 } },
+      codex_spark_quota: { codexWeekly: { usedPercent: 7, resetAt: 1784256370000 } },
+    }), {
+      ctx: { ignoreCodexQuotaTelemetry: true },
+      options: { remoteProfile: { profileId: "ssh-work", displayHost: "workbox" } },
+    });
+
+    assert.strictEqual(res.statusCode, 204);
+    assert.strictEqual(res.calls.updateAccountQuota.length, 1);
+    assert.strictEqual(res.calls.updateAccountQuota[0][0], "remote:ssh-work");
+    assert.deepStrictEqual(res.calls.updateAccountQuota[0][1].codexQuota, {
+      codexWeekly: { usedPercent: 43, resetAt: 1784256370000 },
+    });
+    assert.deepStrictEqual(res.calls.updateAccountQuota[0][1].codexSparkQuota, {
+      codexWeekly: { usedPercent: 7, resetAt: 1784256370000 },
+    });
+  });
+
   it("routes remote metadata_only Spark quota through its independent provider", async () => {
     const res = await callStatePost(JSON.stringify({
       state: "idle",

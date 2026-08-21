@@ -98,6 +98,19 @@ function registerSessionIpc(options = {}) {
   );
   on("session-hud:open-dashboard", () => showDashboard({ source: "hud" }));
   on("session-hud:set-pinned", (_event, value) => setSessionHudPinned(!!value));
+  if (typeof options.refreshCodexQuota === "function") {
+    on("quota-ring:refresh", () => {
+      try {
+        const result = options.refreshCodexQuota();
+        // Electron send() does not await this best-effort refresh. Consume a
+        // rejected promise here so a transient App Server failure cannot turn
+        // into an unhandled-rejection warning in the main process.
+        if (result && typeof result.catch === "function") result.catch(() => {});
+      } catch (_error) {
+        // The regular App Server polling interval remains the fallback.
+      }
+    });
+  }
 
   on("settings:open-dashboard", () => showDashboard({ source: "settings" }));
   on("show-dashboard", () => showDashboard());

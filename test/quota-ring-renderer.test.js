@@ -84,7 +84,16 @@ function loadRenderer() {
         dashboardQuotaResetIn: "resets in {time}",
         dashboardQuotaResetHoursMinutes: "{h}h {m}m",
         dashboardQuotaResetMinutes: "{m}m",
-        dashboardQuotaAsOf: "as of {time} ago"
+        dashboardQuotaAsOf: "as of {time} ago",
+        quotaRingResetWord: "reset",
+        quotaRingResetCalendar: "{month}/{day} · D-{days}",
+        quotaRingResetTomorrow: "tomorrow {time}",
+        quotaRingResetToday: "today {time}",
+        quotaRingResetChecking: "reset checking",
+        quotaRingResetRefreshing: "reset refreshing",
+        quotaRingResetLineChecking: "Codex checking",
+        quotaRingConnectionDelay: "{window} · refresh delayed {minutes}m",
+        quotaRingConnectionOffline: "{window} · disconnected"
       }
     };
   `, context);
@@ -515,6 +524,244 @@ describe("quota ring renderer model", () => {
     vm.runInContext("payload.accountQuota = __accountQuota", context);
     const coins = vm.runInContext("collectCoins(1000000)", context);
     assert.strictEqual(coins.length, 0);
+  });
+});
+
+describe("quota ring compact Codex reset readout", () => {
+  function localDate(year, month, day, hour = 0, minute = 0) {
+    return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+  }
+
+  it("uses local calendar D-day rather than rounded elapsed duration", () => {
+    const context = loadRenderer();
+    const now = localDate(2026, 8, 21, 23, 55);
+    // Only ten wall-clock minutes apart, but two local calendar dates apart.
+    const resetAt = localDate(2026, 8, 23, 0, 5);
+    context.__now = now;
+    context.__resetAt = resetAt;
+    const days = vm.runInContext("localCalendarDayDifference(__resetAt, __now)", context);
+    const line = vm.runInContext("formatQuotaResetLine({ resetAt: __resetAt, windowMinutes: 10080 }, __now, 'en')", context);
+    assert.strictEqual(days, 2);
+    assert.strictEqual(line, "7d · D-2 · 00:05");
+  });
+
+  it("formats today and tomorrow with the local reset time", () => {
+    const context = loadRenderer();
+    const now = localDate(2026, 8, 21, 10, 0);
+    context.__now = now;
+    context.__tomorrow = localDate(2026, 8, 22, 13, 47);
+    context.__today = localDate(2026, 8, 21, 18, 5);
+    const tomorrow = vm.runInContext(
+      "formatQuotaResetLine({ resetAt: __tomorrow, windowMinutes: 10080 }, __now, 'en')",
+      context
+    );
+    const today = vm.runInContext(
+      "formatQuotaResetLine({ resetAt: __today, windowMinutes: 10080 }, __now, 'en')",
+      context
+    );
+    assert.match(tomorrow, /^7d · D-1 · \d{2}:47$/);
+    assert.match(today, /^7d · D-0 · \d{2}:05$/);
+  });
+
+  it("shows checking for missing resetAt and refreshing for an expired timestamp", () => {
+    const context = loadRenderer();
+    context.__now = localDate(2026, 8, 21, 10, 0);
+    context.__past = context.__now - 1;
+    assert.strictEqual(
+      vm.runInContext("formatQuotaResetLine({}, __now, 'en')", context),
+      "Codex checking"
+    );
+    assert.strictEqual(
+      vm.runInContext("formatQuotaResetLine({ resetAt: __past }, __now, 'en')", context),
+      "reset refreshing"
+    );
+  });
+
+  it("uses the same binding window for the simple percent and reset line", () => {
+    const context = loadRenderer();
+    const now = localDate(2026, 8, 21, 10, 0);
+    const model = modelFor(context, {
+      codexQuota: {
+        group: {
+          codexFiveHour: {
+            usedPercent: 20,
+            resetAt: localDate(2026, 8, 22, 12, 0),
+            windowMinutes: 300,
+          },
+          codexWeekly: {
+            usedPercent: 76,
+            resetAt: localDate(2026, 8, 27, 13, 47),
+            windowMinutes: 10080,
+          },
+        },
+        lastSeenAt: now,
+      },
+    }, 2, now);
+    context.__model = model;
+    context.__now = now;
+    vm.runInContext("payload.simpleRemaining = true", context);
+    const row = vm.runInContext("buildCoinRow(__model)", context);
+    const readout = row.children[0];
+    assert.strictEqual(model.binding.field, "codexWeekly");
+    assert.strictEqual(readout.children[0].textContent, "24%");
+    assert.strictEqual(readout.children[1].textContent, "7d · D-6 · 13:47");
+  });
+
+  it("filters the simple ring to Codex and excludes Spark and other providers", () => {
+    const context = loadRenderer();
+    context.__accountQuota = [{
+      claudeQuota: { group: { claudeWeekly: { usedPercent: 10, resetAt: 2_000_000 } } },
+      codexQuota: { group: { codexWeekly: { usedPercent: 20, resetAt: 2_000_000 } } },
+      codexSparkQuota: { group: { codexWeekly: { usedPercent: 1, resetAt: 2_000_000 } } },
+    }];
+    vm.runInContext(
+      "payload.simpleRemaining = true; payload.providerKeys = ['codexQuota']; payload.accountQuota = __accountQuota",
+      context
+    );
+    const coins = vm.runInContext("collectCoins(1000000)", context);
+    assert.deepStrictEqual(Array.from(coins, (coin) => coin.providerKey), ["codexQuota"]);
+  });
+
+  it("deduplicates boundary refresh requests on the one-second tick", () => {
+    const context = loadRenderer();
+    let refreshes = 0;
+    context.window.quotaRingAPI.refreshQuota = () => { refreshes += 1; };
+    vm.runInContext("payload.simpleRemaining = true", context);
+    for (let i = 0; i < 3; i++) {
+      vm.runInContext(
+        "requestResetRefresh({ providerKey: 'codexQuota', sourceKey: null }, { resetAt: 1000 }, 2000)",
+        context
+      );
+    }
+    vm.runInContext(
+      "requestResetRefresh({ providerKey: 'codexQuota', sourceKey: null }, { resetAt: 2000 }, 3000)",
+      context
+    );
+    assert.strictEqual(refreshes, 2);
+  });
+});
+
+describe("quota ring Codex connection status", () => {
+  const NOW = new Date(2026, 7, 21, 10, 0, 0, 0).getTime();
+
+  function codexSource(lastSeenAt = NOW, resetAt = NOW + 2 * 24 * 60 * 60 * 1000) {
+    return [{
+      codexQuota: {
+        lastSeenAt,
+        group: {
+          // Keep one physical bucket in this fixture so the test proves that
+          // the reset line follows the exact bucket that supplies the percent.
+          codexFiveHour: {
+            usedPercent: 24,
+            resetAt,
+            windowMinutes: 300,
+            lastSeenAt,
+          },
+        },
+      },
+    }];
+  }
+
+  function loadSimple(source, status) {
+    const context = loadRenderer();
+    context.__source = source;
+    context.__status = status;
+    vm.runInContext(
+      "payload = { ...payload, simpleRemaining: true, providerKeys: ['codexQuota'], accountQuota: __source, quotaStatus: __status }",
+      context
+    );
+    return context;
+  }
+
+  function readRow(context, now) {
+    context.__now = now;
+    return vm.runInContext(`(() => {
+      const model = collectCoins(__now)[0];
+      const row = buildCoinRow(model, __now);
+      return {
+        model,
+        pct: row.children[0].children[0].textContent,
+        line: row.children[0].children[1].textContent,
+        className: row.className,
+      };
+    })()`, context);
+  }
+
+  it("retains the same percentage while moving fresh -> delayed -> offline -> recovered", () => {
+    const source = codexSource();
+    const context = loadSimple(source, {
+      state: "ready",
+      lastSuccessAt: NOW,
+      lastSeenAt: NOW,
+    });
+
+    const fresh = readRow(context, NOW + 60_000);
+    assert.strictEqual(fresh.pct, "76%");
+    assert.strictEqual(fresh.line, "5h · D-2 · 10:00");
+    assert.doesNotMatch(fresh.className, /quota-(delayed|offline)/);
+
+    context.__lastSuccess = NOW;
+    context.__now = NOW + 6 * 60_000;
+    vm.runInContext(
+      "payload.quotaStatus = { state: 'ready', lastSuccessAt: __lastSuccess, lastSeenAt: __now }",
+      context
+    );
+    const delayed = readRow(context, context.__now);
+    assert.strictEqual(delayed.pct, "76%");
+    assert.strictEqual(delayed.line, "5h · refresh delayed 6m");
+    assert.match(delayed.className, /quota-delayed/);
+
+    vm.runInContext(
+      "payload.quotaStatus = { state: 'offline', lastSuccessAt: __lastSuccess, lastSeenAt: __now }",
+      context
+    );
+    const offline = readRow(context, NOW + 7 * 60_000);
+    assert.strictEqual(offline.pct, "76%");
+    assert.strictEqual(offline.line, "5h · disconnected");
+    assert.match(offline.className, /quota-offline/);
+
+    context.__now = NOW + 8 * 60_000;
+    vm.runInContext(
+      "payload.quotaStatus = { state: 'ready', lastSuccessAt: __now, lastSeenAt: __now }",
+      context
+    );
+    const recovered = readRow(context, context.__now);
+    assert.strictEqual(recovered.pct, "76%");
+    assert.strictEqual(recovered.line, "5h · D-2 · 10:00");
+    assert.doesNotMatch(recovered.className, /quota-(delayed|offline)/);
+  });
+
+  it("keeps a recent startup cache and uses a placeholder when no cache exists", () => {
+    const cached = loadSimple(codexSource(NOW - 60_000), {
+      state: "starting",
+      lastSuccessAt: null,
+      lastSeenAt: NOW,
+    });
+    const cachedRow = readRow(cached, NOW);
+    assert.strictEqual(cachedRow.pct, "76%");
+    assert.strictEqual(cachedRow.line, "5h · D-2 · 10:00");
+
+    const empty = loadSimple([], {
+      state: "starting",
+      lastSuccessAt: null,
+      lastSeenAt: NOW,
+    });
+    const placeholder = readRow(empty, NOW);
+    assert.strictEqual(placeholder.pct, "—%");
+    assert.strictEqual(placeholder.line, "Codex checking");
+    assert.match(placeholder.className, /quota-connecting/);
+  });
+
+  it("does not treat an App Server heartbeat as a successful quota refresh", () => {
+    const context = loadSimple(codexSource(NOW - 10 * 60_000), {
+      state: "starting",
+      lastSuccessAt: null,
+      lastSeenAt: NOW,
+    });
+    const row = readRow(context, NOW);
+    assert.strictEqual(row.pct, "76%");
+    assert.strictEqual(row.line, "5h · refresh delayed 10m");
+    assert.match(row.className, /quota-delayed/);
   });
 });
 

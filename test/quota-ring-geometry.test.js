@@ -1,5 +1,7 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const ringGeom = require("../src/quota-ring-geometry");
 const {
@@ -61,6 +63,26 @@ describe("quota ring — coin counting", () => {
       }],
     };
     assert.strictEqual(countQuotaCoins(sparkOnly, true), 0);
+  });
+
+  it("reserves one Codex placeholder only during the initial App Server handshake", () => {
+    const empty = { accountQuota: [] };
+    const options = {
+      providerKeys: ["codexQuota"],
+      showPlaceholder: true,
+    };
+    assert.strictEqual(countQuotaCoins(empty, true, {
+      ...options,
+      quotaStatus: { state: "starting" },
+    }), 1);
+    assert.strictEqual(countQuotaCoins(empty, true, {
+      ...options,
+      quotaStatus: { state: "offline" },
+    }), 0);
+    assert.strictEqual(countQuotaCoins(empty, true, {
+      ...options,
+      quotaStatus: { state: "ready" },
+    }), 0);
   });
 
   it("counts Antigravity third-party-only quota without creating another agent coin", () => {
@@ -211,7 +233,7 @@ describe("quota ring — bounds placement", () => {
       avoidRects: avoids,
     });
 
-    assert.deepStrictEqual(r.contentBounds, { x: 1087, y: 540, width: 88, height: 146 });
+    assert.deepStrictEqual(r.contentBounds, { x: 1019, y: 540, width: 156, height: 146 });
     for (const rect of avoids) {
       assert.strictEqual(
         ringGeom.overlapArea(r.contentBounds, rect, 6),
@@ -219,6 +241,31 @@ describe("quota ring — bounds placement", () => {
         `Orbit overlaps ${JSON.stringify(rect)}`
       );
     }
+  });
+});
+
+describe("quota ring compact reset line geometry", () => {
+  it("keeps the geometry readout width exactly in sync with quota-ring.html", () => {
+    const geometrySource = fs.readFileSync(
+      path.join(__dirname, "..", "src", "quota-ring-geometry.js"),
+      "utf8"
+    );
+    const htmlSource = fs.readFileSync(
+      path.join(__dirname, "..", "src", "quota-ring.html"),
+      "utf8"
+    );
+    const geometryWidth = Number(
+      (geometrySource.match(/const READOUT_W = (\d+)/) || [])[1]
+    );
+    const cssWidth = Number(
+      (htmlSource.match(/\.readout\s*\{[\s\S]*?width:\s*(\d+)px/) || [])[1]
+    );
+    const resetRule = htmlSource.match(/\.readout \.reset\s*\{([\s\S]*?)\}/);
+    assert.strictEqual(geometryWidth, 112);
+    assert.strictEqual(cssWidth, 112);
+    assert.match(resetRule && resetRule[1] || "", /font-size:\s*10px/);
+    assert.match(resetRule && resetRule[1] || "", /font-weight:\s*650/);
+    assert.strictEqual(cssWidth, geometryWidth);
   });
 });
 

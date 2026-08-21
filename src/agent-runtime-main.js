@@ -75,6 +75,12 @@ function createAgentRuntimeMain(options = {}) {
   const clearCodexNotifyBubbles = options.clearCodexNotifyBubbles || (() => {});
   const showCodexUserInputBubble = options.showCodexUserInputBubble || (() => false);
   const clearCodexUserInputBubbles = options.clearCodexUserInputBubbles || (() => {});
+  // The desktop app can use the official Codex App Server for account quota.
+  // In that mode local rollout JSONL is still useful for session/activity
+  // state, but its quota fields are deliberately ignored so Spark or a stale
+  // turn cannot overwrite the authoritative local App Server value. Remote
+  // profiles keep their independent Dashboard quota feed.
+  const ignoreCodexLogQuota = options.ignoreCodexLogQuota === true;
 
   let codexMonitor = null;
   const codexTurnFence = createCodexTurnFence({ now, debugLog });
@@ -239,7 +245,9 @@ function createAgentRuntimeMain(options = {}) {
           profileId: sessionIdentity.profileId,
           rawSessionId: sessionIdentity.rawSessionId,
         };
-        const accountQuotas = normalizeCodexMonitorAccountQuotas(extra);
+        const accountQuotas = ignoreCodexLogQuota && sessionIdentity.profileId === "local"
+          ? null
+          : normalizeCodexMonitorAccountQuotas(extra);
         recordCodexTurnIdCapture(sessionId, "jsonl", event, extra && extra.turnId);
         const annotateCodexAccountQuota = () => {
           if (!accountQuotas) return;

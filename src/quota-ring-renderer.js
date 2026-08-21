@@ -16,6 +16,7 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 const STALE_AFTER_MS = 5 * 60 * 1000;
+const CONNECTION_DELAY_MS = 5 * 60 * 1000;
 const MAX_COINS = 4; // must match quota-ring-geometry RING_MAX_COINS
 
 // Mirrors RING_PROVIDERS in quota-ring-geometry.js (that file is CommonJS; this
@@ -98,17 +99,21 @@ let payload = {
   accountQuota: [],
   quotaAgentIcons: {},
   displayMode: "used",
+  providerKeys: null,
+  simpleRemaining: false,
+  quotaStatus: { state: "starting", lastSuccessAt: null, lastSeenAt: null },
   side: "left",
   translations: {},
 };
 const clusterEl = document.getElementById("cluster");
 
-function t(key) {
+function t(key, fallback = key) {
   const dict = payload && payload.translations ? payload.translations : {};
-  return dict[key] || key;
+  return dict[key] || fallback;
 }
 
 function quotaDisplayMode() {
+  if (payload && payload.simpleRemaining === true) return "remaining";
   return payload && payload.displayMode === "remaining" ? "remaining" : "used";
 }
 
@@ -123,6 +128,81 @@ function formatWindowLabel(windowMinutes, fallbackLabel) {
   if (minutes % (24 * 60) === 0) return `${minutes / (24 * 60)}d`;
   if (minutes % 60 === 0) return `${minutes / 60}h`;
   return `${Math.round(minutes)}m`;
+}
+
+const LOCAL_CALENDAR_DAY_MS = 24 * 60 * 60 * 1000;
+
+function finiteResetAt(value) {
+  try {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+// Calendar arithmetic deliberately goes through the local year/month/day
+// fields before converting to UTC. That makes D-N stable across DST changes;
+// subtracting timestamps would turn a 23-hour spring-forward day into the
+// wrong calendar distance.
+function localCalendarDayDifference(resetAt, now = Date.now()) {
+  const resetMs = finiteResetAt(resetAt);
+  const nowMs = Number(now);
+  if (resetMs === null || !Number.isFinite(nowMs)) return null;
+  const resetDate = new Date(resetMs);
+  const nowDate = new Date(nowMs);
+  if (!Number.isFinite(resetDate.getTime()) || !Number.isFinite(nowDate.getTime())) return null;
+  const resetDay = Date.UTC(resetDate.getFullYear(), resetDate.getMonth(), resetDate.getDate());
+  const nowDay = Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  return Math.round((resetDay - nowDay) / LOCAL_CALENDAR_DAY_MS);
+}
+
+function formatLocalResetTime(resetAt, locale) {
+  const date = new Date(resetAt);
+  // Do not use a locale's short-time convention here: in a few locales
+  // Intl prints midnight as 24:xx, while the compact contract is always local
+  // HH:mm. The locale argument is retained for callers that share this helper.
+  void locale;
+  if (!Number.isFinite(date.getTime())) return "--:--";
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
+function replaceResetTemplate(template, values) {
+  let text = String(template || "");
+  for (const [key, value] of Object.entries(values || {})) {
+    text = text.replace(new RegExp(`\\{${key}\\}`, "g"), String(value));
+  }
+  return text;
+}
+
+// The compact ring is intentionally one line below the headline. Keep this
+// formatter pure so the same selected bucket can be exercised without a DOM.
+function formatQuotaResetLine(window, now = Date.now(), locale = payload && payload.lang) {
+  const resetAt = finiteResetAt(window && window.resetAt);
+  if (resetAt === null) return t("quotaRingResetLineChecking", t("quotaRingResetChecking"));
+
+  const nowMs = Number(now);
+  if (!Number.isFinite(nowMs) || resetAt <= nowMs || (window && window.reset === true)) {
+    return t("quotaRingResetRefreshing", t("quotaRingResetLineChecking", "Codex checking"));
+  }
+
+  const days = localCalendarDayDifference(resetAt, nowMs);
+  if (days === null || days < 0) {
+    return t("quotaRingResetRefreshing", t("quotaRingResetLineChecking", "Codex checking"));
+  }
+  // The compact reset subtitle intentionally stays semantic and language
+  // neutral: the selected bucket's own window, local calendar D-N, and local
+  // HH:mm. This avoids a date/time word changing the width of the widget.
+  const windowLabel = formatWindowLabel(
+    window && window.windowMinutes,
+    window && (window.label || window.fallbackLabel)
+      ? String(window.label || window.fallbackLabel).split("·").pop()
+      : ""
+  );
+  if (!windowLabel) return t("quotaRingResetLineChecking", t("quotaRingResetChecking"));
+  return `${windowLabel} · D-${days} · ${formatLocalResetTime(resetAt, locale)}`;
 }
 
 // One definition of the thresholds: the ring's color, the pulse, and whether
@@ -173,6 +253,14 @@ function providerHasDrawableQuota(source, def) {
   if (!group) return false;
   return [...def.outer, ...def.inner].some((candidate) =>
     group[candidate.field] && typeof group[candidate.field] === "object");
+}
+
+function visibleProviderDefs() {
+  if (!Array.isArray(payload.providerKeys) || payload.providerKeys.length === 0) {
+    return RING_PROVIDERS;
+  }
+  const allowed = new Set(payload.providerKeys);
+  return RING_PROVIDERS.filter((def) => allowed.has(def.key));
 }
 
 // Select one candidate for a physical ring. A live bucket always beats a reset
@@ -272,6 +360,7 @@ function buildCoinModel(source, def, now, multiSource) {
     sourceKey: source.sourceKey === undefined ? null : source.sourceKey,
     sourceMarker: visibleHost,
     glyphUrl: payload.quotaAgentIcons && payload.quotaAgentIcons[def.key],
+    providerLastSeenAt: providerSeen,
     windows,
     binding,
     displayWindow,
@@ -284,17 +373,105 @@ function buildCoinModel(source, def, now, multiSource) {
   };
 }
 
+function isLocalQuotaModel(model) {
+  // The App Server status belongs only to this desktop's local Codex account.
+  // Remote Codex sources remain valid Dashboard/ring data and use their own
+  // bucket freshness instead of inheriting a local reconnect warning.
+  return model && (model.sourceKey === undefined || model.sourceKey === null || model.sourceKey === "");
+}
+
+function finiteTimestamp(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+function replaceConnectionTemplate(template, values) {
+  let text = String(template || "");
+  for (const [key, value] of Object.entries(values || {})) {
+    text = text.replace(new RegExp(`\\{${key}\\}`, "g"), String(value));
+  }
+  return text;
+}
+
+function getQuotaConnectionState(model, now = Date.now()) {
+  if (!payload.simpleRemaining || !model || model.providerKey !== "codexQuota" || !isLocalQuotaModel(model)) {
+    return { state: "normal", minutes: 0, lastSuccessAt: null };
+  }
+  const hasStatus = payload.quotaStatus && typeof payload.quotaStatus === "object";
+  // Older/full-renderer callers do not carry App Server status. Keep those
+  // paths purely quota-driven; the compact main-process payload always sends
+  // the explicit status object below.
+  if (!hasStatus) return { state: "normal", minutes: 0, lastSuccessAt: null };
+  const status = payload.quotaStatus;
+  const statusState = String(status.state || "").toLowerCase();
+  // `lastSeenAt` is only the App Server connection heartbeat; it must not
+  // make an old cached quota look freshly refreshed. A cached provider's own
+  // observation is the fallback until the first successful App Server read.
+  const lastSuccessAt = finiteTimestamp(status.lastSuccessAt)
+    || finiteTimestamp(providerSeenAt({
+      lastSeenAt: model.providerLastSeenAt,
+    }));
+  if (statusState === "offline" || statusState === "disconnected") {
+    return { state: "offline", minutes: 0, lastSuccessAt };
+  }
+  if (model.state === "reset") {
+    return { state: "normal", minutes: 0, lastSuccessAt };
+  }
+  if (!model.binding && (statusState === "starting" || statusState === "connecting" || !statusState)) {
+    return { state: "connecting", minutes: 0, lastSuccessAt };
+  }
+  const elapsed = lastSuccessAt === null ? null : Math.max(0, Number(now) - lastSuccessAt);
+  if (elapsed !== null && elapsed >= CONNECTION_DELAY_MS) {
+    return {
+      state: "delayed",
+      minutes: Math.max(5, Math.floor(elapsed / 60000)),
+      lastSuccessAt,
+    };
+  }
+  return { state: "normal", minutes: 0, lastSuccessAt };
+}
+
+function buildPlaceholderCoinModel() {
+  return {
+    providerKey: "codexQuota",
+    label: "Codex",
+    host: null,
+    sourceKey: "",
+    sourceMarker: null,
+    glyphUrl: payload.quotaAgentIcons && payload.quotaAgentIcons.codexQuota,
+    windows: [],
+    binding: null,
+    displayWindow: null,
+    restingWindow: null,
+    state: "connecting",
+    near: false,
+    placeholder: true,
+  };
+}
+
 function collectCoins(now) {
   const sources = Array.isArray(payload.accountQuota) ? payload.accountQuota : [];
+  const providers = visibleProviderDefs();
   const drawableSources = sources.filter((source) =>
     source && typeof source === "object"
-      && RING_PROVIDERS.some((def) => providerHasDrawableQuota(source, def)));
+      && providers.some((def) => providerHasDrawableQuota(source, def)));
   const multiSource = drawableSources.length > 1;
   const coins = [];
   for (const source of drawableSources) {
-    for (const def of RING_PROVIDERS) {
+    for (const def of providers) {
       const model = buildCoinModel(source, def, now, multiSource);
       if (model) coins.push(model);
+    }
+  }
+  if (!coins.length
+      && payload.simpleRemaining === true
+      && Array.isArray(payload.providerKeys)
+      && payload.providerKeys.includes("codexQuota")) {
+    const status = payload.quotaStatus && typeof payload.quotaStatus === "object"
+      ? String(payload.quotaStatus.state || "").toLowerCase()
+      : "starting";
+    if (status === "starting" || status === "connecting" || !status) {
+      coins.push(buildPlaceholderCoinModel());
     }
   }
   return coins;
@@ -405,9 +582,11 @@ function buildCoinSvg(model) {
   return svg;
 }
 
-function buildCoinRow(model) {
+function buildCoinRow(model, now = Date.now()) {
   const row = document.createElement("div");
-  row.className = `coin-row is-${model.state}`;
+  const connection = getQuotaConnectionState(model, now);
+  row.className = `coin-row is-${model.state}${payload.simpleRemaining ? " simple-remaining" : ""}`
+    + (connection.state !== "normal" ? ` quota-${connection.state}` : "");
   // The hosting Electron panel is intentionally non-focusable so checking
   // quota never steals focus from the terminal. Treat the ring as a decorative
   // pointer convenience; keyboard/screen-reader access remains in Dashboard.
@@ -422,8 +601,15 @@ function buildCoinRow(model) {
   // During a flashback the rolling window borrows the readout back. The rings
   // never change — only which window the digits are reporting — so the alert
   // stays on screen the whole time.
-  const shown = model.flashingResting ? model.restingWindow : model.displayWindow;
-  if (shown && shown.reset) {
+  // The compact Codex widget reports the most constrained window (lowest
+  // remaining percentage). The full multi-provider ring keeps its historical
+  // rolling-window/readout hand-off behavior.
+  const shown = payload.simpleRemaining
+    ? (model.binding || model.displayWindow)
+    : (model.flashingResting ? model.restingWindow : model.displayWindow);
+  if (model.placeholder) {
+    pct.textContent = "—%";
+  } else if (shown && shown.reset) {
     pct.textContent = quotaDisplayMode() === "remaining" ? "100%" : "0%";
     win.textContent = t("quotaRingReset");
   } else if (shown) {
@@ -433,8 +619,33 @@ function buildCoinRow(model) {
     pct.textContent = "—";
     win.textContent = model.windows[0] ? model.windows[0].label : "";
   }
-  readout.append(pct, win);
-  if (model.sourceMarker) {
+  readout.appendChild(pct);
+  if (payload.simpleRemaining) {
+    const reset = document.createElement("span");
+    reset.className = "reset";
+    if (model.placeholder || connection.state === "connecting") {
+      reset.textContent = t("quotaRingResetLineChecking", "Codex checking");
+    } else if (connection.state === "offline") {
+      reset.textContent = replaceConnectionTemplate(
+        t("quotaRingConnectionOffline", "{window} · disconnected"),
+        { window: shown && shown.label ? shown.label : "Codex" }
+      );
+    } else if (connection.state === "delayed") {
+      reset.textContent = replaceConnectionTemplate(
+        t("quotaRingConnectionDelay", "{window} · refresh delayed {minutes}m"),
+        {
+          window: shown && shown.label ? shown.label : "Codex",
+          minutes: connection.minutes,
+        }
+      );
+    } else {
+      reset.textContent = formatQuotaResetLine(shown);
+    }
+    readout.appendChild(reset);
+  } else {
+    readout.appendChild(win);
+  }
+  if (!payload.simpleRemaining && model.sourceMarker) {
     const source = document.createElement("span");
     source.className = "source";
     source.textContent = model.sourceMarker;
@@ -442,6 +653,9 @@ function buildCoinRow(model) {
   }
 
   row.append(readout, buildCoinSvg(model));
+  if (payload.simpleRemaining) {
+    row.setAttribute("aria-label", `Codex ${pct.textContent} ${readout.children[1].textContent}`);
+  }
   return row;
 }
 
@@ -480,6 +694,38 @@ let flashTimer = null;
 // separator can appear inside a component.
 function coinKey(model) {
   return JSON.stringify([model.providerKey, model.sourceKey ?? null]);
+}
+
+// The App Server already coalesces overlapping reads, but the renderer also
+// keeps the one-second wall-clock tick from sending a request every second
+// after a reset boundary. A new selected resetAt starts a new boundary; an
+// already-expired initial snapshot gets one best-effort refresh as well.
+const resetRefreshState = new Map(); // coin key -> { resetAt, requested }
+
+function requestResetRefresh(model, selected, now) {
+  if (payload.simpleRemaining !== true || model.providerKey !== "codexQuota") return;
+  const key = coinKey(model);
+  const resetAt = finiteResetAt(selected && selected.resetAt);
+  if (resetAt === null) {
+    resetRefreshState.delete(key);
+    return;
+  }
+
+  let state = resetRefreshState.get(key);
+  if (!state || state.resetAt !== resetAt) {
+    state = { resetAt, requested: false };
+    resetRefreshState.set(key, state);
+  }
+  if (state.requested || (resetAt > now && !(selected && selected.reset === true))) return;
+  state.requested = true;
+  try {
+    if (window.quotaRingAPI && typeof window.quotaRingAPI.refreshQuota === "function") {
+      window.quotaRingAPI.refreshQuota();
+    }
+  } catch (_error) {
+    // Refresh is only a boundary hint; the normal two-minute poll remains the
+    // fallback when IPC is unavailable or the App Server is offline.
+  }
 }
 
 // A coin only has something to flash back TO when the alert took the headline
@@ -588,6 +834,7 @@ let lastFingerprint = "";
 function fingerprint(now) {
   const coins = collectCoins(now);
   const digest = coins.map((m) => {
+    const connection = getQuotaConnectionState(m, now);
     const windows = m.windows.map((w) => {
       const resetIn = Number.isFinite(w.resetAt) && w.resetAt > now
         ? Math.ceil((w.resetAt - now) / 60000)
@@ -600,7 +847,7 @@ function fingerprint(now) {
     // Include the flash so the 1s tick can repaint when one expires, as a
     // backstop for the precise timer. (It cannot recover a panel that was
     // destroyed and rebuilt mid-flash — that takes the whole Map with it.)
-    return `${m.providerKey}:${m.host || ""}:${m.state}:${isFlashing(m, now) ? 1 : 0}:${windows}`;
+    return `${m.providerKey}:${m.host || ""}:${m.state}:${m.placeholder ? 1 : 0}:${connection.state}:${connection.minutes}:${isFlashing(m, now) ? 1 : 0}:${windows}`;
   }).join("|");
   return `${quotaDisplayMode()}|${digest}`;
 }
@@ -619,7 +866,8 @@ function render() {
 
   for (const model of visible) {
     model.flashingResting = isFlashing(model, now);
-    clusterEl.appendChild(buildCoinRow(model));
+    requestResetRefresh(model, model.binding || model.displayWindow, now);
+    clusterEl.appendChild(buildCoinRow(model, now));
   }
   if (overflow > 0) clusterEl.appendChild(buildOverflow(overflow));
 }
@@ -639,6 +887,15 @@ async function init() {
       accountQuota: Array.isArray(next && next.accountQuota) ? next.accountQuota : [],
       quotaAgentIcons: (next && next.quotaAgentIcons) || {},
       displayMode: next && next.displayMode === "remaining" ? "remaining" : "used",
+      providerKeys: Array.isArray(next && next.providerKeys) ? next.providerKeys : null,
+      simpleRemaining: next && next.simpleRemaining === true,
+      quotaStatus: next && next.quotaStatus && typeof next.quotaStatus === "object"
+        ? {
+          state: typeof next.quotaStatus.state === "string" ? next.quotaStatus.state : "starting",
+          lastSuccessAt: finiteTimestamp(next.quotaStatus.lastSuccessAt),
+          lastSeenAt: finiteTimestamp(next.quotaStatus.lastSeenAt),
+        }
+        : { state: "starting", lastSuccessAt: null, lastSeenAt: null },
       side: next && next.side === "right" ? "right" : "left",
       translations: payload.translations,
       lang: payload.lang,

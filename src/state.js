@@ -1357,6 +1357,22 @@ function updateAccountQuota(host, quotas = {}) {
   return changed;
 }
 
+// Remove a session-independent provider without touching other providers. The
+// official App Server is authoritative for the local general Codex quota, so
+// the startup hand-off clears rollout-era values before the first response;
+// otherwise a stale JSONL number could be visible while the client is starting.
+function clearAccountQuotaProvider(providerKey, options = {}) {
+  const localOnly = options.localOnly === true;
+  const cleared = accountQuota.clearProvider(
+    providerKey,
+    localOnly ? (sourceKey) => sourceKey === "" : undefined
+  );
+  if (!cleared) return 0;
+  accountQuota.flush();
+  if (options.broadcast !== false) emitSessionSnapshot({ force: true });
+  return cleared;
+}
+
 function clearLocalClaudeQuota(options = {}) {
   const cleared = accountQuota.clearProvider(
     "claudeQuota",
@@ -2916,6 +2932,7 @@ return {
   updateSessionMetadata,
   clearClaudeStatuslineAuthority,
   updateAccountQuota,
+  clearAccountQuotaProvider,
   clearLocalClaudeQuota,
   getQuotaSourceCount,
   clearPermissionNotification,

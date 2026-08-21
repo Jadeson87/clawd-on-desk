@@ -151,6 +151,11 @@ const { WIN_TOPMOST_LEVEL } = createTopmostRuntime;
 const createThemeFadeSequencer = require("./theme-fade-sequencer");
 const createThemeRuntime = require("./theme-runtime");
 const createAgentRuntimeMain = require("./agent-runtime-main");
+const {
+  createCodexQuotaClient,
+  getRemainingPercent: getCodexRemainingPercent,
+} = require("./codex-quota-client");
+const { BUILD_IDENTITY } = require("./build-identity");
 const createFloatingWindowRuntime = require("./floating-window-runtime");
 const createPetWindowRuntime = require("./pet-window-runtime");
 const { createTestReactionHandler } = require("./test-reaction");
@@ -1072,6 +1077,10 @@ let claudeQuotaCollectionEnabled = _settingsController.get("claudeQuotaCollectio
 let quotaMergeSources = _settingsController.get("quotaMergeSources");
 let sessionHudCleanupDetached = _settingsController.get("sessionHudCleanupDetached");
 let sessionHudPinned = _settingsController.get("sessionHudPinned");
+// Narrow status contract for the compact local Codex quota ring. The quota
+// value itself remains in the account-quota store; only connection/freshness
+// state crosses into the renderer.
+let codexQuotaStatus = Object.freeze({ state: "starting", lastSuccessAt: null, lastSeenAt: null });
 let sessionStaleMs = _settingsController.get("sessionStaleMs");
 let workingStaleMs = _settingsController.get("workingStaleMs");
 let detachedIdleStaleMs = _settingsController.get("detachedIdleStaleMs");
@@ -2275,6 +2284,11 @@ const _sessionHud = require("./session-hud")({
   get sessionHudShowContextUsage() { return sessionHudShowContextUsage; },
   get sessionHudShowQuota() { return sessionHudShowQuota; },
   get quotaRingDisplayMode() { return quotaRingDisplayMode; },
+  getQuotaRingStatus: () => codexQuotaStatus,
+  // The pet-attached widget is intentionally limited to the official general
+  // Codex quota. Claude, Copilot, Antigravity, and Spark remain Dashboard data.
+  quotaRingProviderKeys: ["codexQuota"],
+  quotaRingAlwaysVisible: true,
   get sessionHudPinned() { return sessionHudPinned; },
   get lowPowerIdleMode() { return lowPowerIdleMode; },
   getMiniMode: () => _mini.getMiniMode(),
@@ -2312,6 +2326,53 @@ agentRuntime = createAgentRuntimeMain({
   clearCodexNotifyBubbles: (...args) => clearCodexNotifyBubbles(...args),
   showCodexUserInputBubble: (...args) => showCodexUserInputBubble(...args),
   clearCodexUserInputBubbles: (...args) => clearCodexUserInputBubbles(...args),
+  ignoreCodexLogQuota: true,
+});
+
+// A single persistent App Server client is cheaper and more accurate than
+// repeatedly starting `codex app-server` for every paint. Its callback enters
+// the existing account-quota store, which handles persistence and snapshot
+// broadcasts for both the Dashboard and the always-on ring.
+const _codexQuotaClient = createCodexQuotaClient({
+  version: BUILD_IDENTITY.version,
+  onQuota: (group) => {
+    if (!_state || !group) return;
+    _state.updateAccountQuota(null, { codexQuota: group });
+    try {
+      const remaining = getCodexRemainingPercent(group);
+      sessionLog(`codex app-server quota updated: remaining=${remaining === null ? "-" : `${remaining}%`}`);
+    } catch {}
+  },
+  onError: (error) => {
+    try {
+      sessionLog(`codex app-server quota unavailable: ${error && error.message ? error.message : error}`);
+    } catch {}
+  },
+  onStatus: (status) => {
+    const state = status && typeof status.state === "string" ? status.state : "starting";
+    const now = Number.isFinite(Number(status && status.lastSeenAt))
+      ? Number(status.lastSeenAt)
+      : Date.now();
+    const previous = codexQuotaStatus;
+    const next = {
+      state,
+      lastSuccessAt: state === "ready"
+        ? (Number.isFinite(Number(status && status.lastSuccessAt))
+          ? Number(status.lastSuccessAt)
+          : now)
+        : previous.lastSuccessAt,
+      lastSeenAt: now,
+    };
+    if (previous.state === next.state
+        && previous.lastSuccessAt === next.lastSuccessAt
+        && previous.lastSeenAt === next.lastSeenAt) return;
+    codexQuotaStatus = Object.freeze(next);
+    // Status is intentionally renderer-only. It is not folded into the
+    // session snapshot or any notification/presence channel.
+    try {
+      if (_state && _sessionHud) _sessionHud.broadcastSessionSnapshot(_state.buildSessionSnapshot());
+    } catch {}
+  },
 });
 
 // ── HTTP server — delegated to src/server.js ──
@@ -2362,6 +2423,9 @@ const _serverCtx = {
   clearClaudeStatuslineAuthority: (profileId) => _state.clearClaudeStatuslineAuthority(profileId),
   clearLocalClaudeQuota: () => _state.clearLocalClaudeQuota(),
   updateAccountQuota: (host, quotas) => _state.updateAccountQuota(host, quotas),
+  // General Codex quota comes from the local official App Server client. Do
+  // not let hook/rollout metadata reintroduce Spark or stale generic values.
+  ignoreCodexQuotaTelemetry: true,
   resolvePermissionEntry,
   sendPermissionResponse,
   addPendingPermission,
@@ -3769,6 +3833,7 @@ registerSettingsAnimationOverridesIpc({
 });
 // ── Auto-updater — delegated to src/updater.js ──
 const _updaterCtx = {
+  buildIdentity: BUILD_IDENTITY,
   get doNotDisturb() { return doNotDisturb; },
   get miniMode() { return _mini.getMiniMode(); },
   get lang() { return lang; },
@@ -3994,6 +4059,7 @@ registerSessionIpc({
       console.warn("Clawd: failed to pin Session HUD:", result.message);
     }
   },
+  refreshCodexQuota: () => _codexQuotaClient.refresh(),
   getLanWsServer: () => _lanWss,
 });
 
@@ -4715,6 +4781,16 @@ if (!gotTheLock) {
     // shouldn't see its file watcher spin up on the next launch.
     agentRuntime.startCodexLogMonitor();
 
+    // The App Server is authoritative for NEW local general Codex values, but
+    // a reconnect must not erase the last known valid number. Keep that cache
+    // visible while status flows through the narrow ring-only status channel.
+    try {
+      _state.clearAccountQuotaProvider("codexSparkQuota", { localOnly: true, broadcast: false });
+      _codexQuotaClient.start();
+    } catch (error) {
+      console.warn("Clawd: Codex App Server quota client not started:", error && error.message);
+    }
+
     // Auto-install VS Code/Cursor terminal-focus extension
     try { installTerminalFocusExtension(); } catch (err) {
       console.warn("Clawd: failed to auto-install terminal-focus extension:", err.message);
@@ -4774,6 +4850,7 @@ if (!gotTheLock) {
     stopFeishuApprovalClient();
     _perm.cleanup();
     _server.cleanup();
+    try { _codexQuotaClient.stop(); } catch {}
     if (_lanWss) _lanWss.cleanup();
     _updateBubble.cleanup();
     _state.cleanup();

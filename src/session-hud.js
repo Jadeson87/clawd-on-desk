@@ -68,6 +68,7 @@ function evaluateBaseEligible({
   miniMode,
   miniTransitioning,
   showQuota,
+  providerKeys,
 }) {
   if (!snapshot) return false;
   if (petHidden) return false;
@@ -78,8 +79,25 @@ function evaluateBaseEligible({
   // still be checked ("a remote's quota before starting work") even with the
   // Session HUD turned off.
   const hudEligible = sessionHudEnabled !== false && snapshotHasVisibleSessions(snapshot);
-  const ringEligible = countQuotaCoins(snapshot, showQuota) > 0;
+  const ringEligible = countQuotaCoins(snapshot, showQuota, { providerKeys }) > 0;
   return hudEligible || ringEligible;
+}
+
+function evaluateQuotaRingVisible({
+  snapshot,
+  petHidden,
+  miniMode,
+  miniTransitioning,
+  showQuota,
+  providerKeys,
+  quotaStatus,
+}) {
+  if (!snapshot || petHidden || miniMode || miniTransitioning || showQuota === false) return false;
+  return countQuotaCoins(snapshot, true, {
+    providerKeys,
+    showPlaceholder: true,
+    quotaStatus,
+  }) > 0;
 }
 
 function pointInExpandedRect(point, rect, pad) {
@@ -131,6 +149,7 @@ function evaluateShouldShow({
   miniMode,
   miniTransitioning,
   showQuota,
+  providerKeys,
 }) {
   const baseEligible = evaluateBaseEligible({
     snapshot,
@@ -139,6 +158,7 @@ function evaluateShouldShow({
     miniMode,
     miniTransitioning,
     showQuota,
+    providerKeys,
   });
   if (!baseEligible) return { show: false, nextHoldUntil: 0 };
   if (sessionHudPinned === true) return { show: true, nextHoldUntil: 0 };
@@ -183,8 +203,8 @@ function computeHudLayout(snapshot, options = {}) {
 // need the count — quota alone can keep the pet's floating UI up (the "check a
 // remote's quota before starting work" moment), and the ring window is sized
 // from it.
-function countQuotaCoins(snapshot, showQuota) {
-  return ringGeom.countQuotaCoins(snapshot, showQuota);
+function countQuotaCoins(snapshot, showQuota, options = {}) {
+  return ringGeom.countQuotaCoins(snapshot, showQuota, options);
 }
 
 function computeHudHeight(rowCount) {
@@ -337,6 +357,24 @@ module.exports = function initSessionHud(ctx) {
     return typeof ctx.getMiniTransitioning === "function" && ctx.getMiniTransitioning();
   }
 
+  function getQuotaRingStatus() {
+    if (typeof ctx.getQuotaRingStatus !== "function") {
+      return { state: "starting", lastSuccessAt: null, lastSeenAt: null };
+    }
+    try {
+      const status = ctx.getQuotaRingStatus();
+      return status && typeof status === "object"
+        ? {
+          state: typeof status.state === "string" ? status.state : "starting",
+          lastSuccessAt: Number.isFinite(Number(status.lastSuccessAt)) ? Number(status.lastSuccessAt) : null,
+          lastSeenAt: Number.isFinite(Number(status.lastSeenAt)) ? Number(status.lastSeenAt) : null,
+        }
+        : { state: "starting", lastSuccessAt: null, lastSeenAt: null };
+    } catch {
+      return { state: "starting", lastSuccessAt: null, lastSeenAt: null };
+    }
+  }
+
   function baseEligible(snapshot = latestSnapshot) {
     return evaluateBaseEligible({
       snapshot,
@@ -345,6 +383,7 @@ module.exports = function initSessionHud(ctx) {
       miniMode: getMiniMode(),
       miniTransitioning: getMiniTransitioning(),
       showQuota: ctx.sessionHudShowQuota !== false,
+      providerKeys: ctx.quotaRingProviderKeys,
     });
   }
 
@@ -352,6 +391,20 @@ module.exports = function initSessionHud(ctx) {
     if (!baseEligible(snapshot)) return false;
     if (ctx.sessionHudPinned === true) return true;
     return clickRevealed;
+  }
+
+  function shouldShowQuotaRing(snapshot = latestSnapshot) {
+    const alwaysVisible = ctx.quotaRingAlwaysVisible !== false;
+    if (!alwaysVisible) return shouldShow(snapshot);
+    return evaluateQuotaRingVisible({
+      snapshot,
+      petHidden: ctx.petHidden,
+      miniMode: getMiniMode(),
+      miniTransitioning: getMiniTransitioning(),
+      showQuota: ctx.sessionHudShowQuota !== false,
+      providerKeys: ctx.quotaRingProviderKeys,
+      quotaStatus: getQuotaRingStatus(),
+    });
   }
 
   function isAutoHidePollingNeeded() {
@@ -418,7 +471,11 @@ module.exports = function initSessionHud(ctx) {
       const computed = computeSessionHudBounds({ hitRect, anchorRect, workArea, width, height, scale, widthScale });
       contentBounds = computed && computed.contentBounds;
     }
-    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false);
+    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false, {
+      providerKeys: ctx.quotaRingProviderKeys,
+      showPlaceholder: true,
+      quotaStatus: getQuotaRingStatus(),
+    });
     const ring = coinCount > 0
       ? ringGeom.computeQuotaRingBounds({
         hitRect,
@@ -471,6 +528,7 @@ module.exports = function initSessionHud(ctx) {
       miniMode: getMiniMode(),
       miniTransitioning: getMiniTransitioning(),
       showQuota: ctx.sessionHudShowQuota !== false,
+      providerKeys: ctx.quotaRingProviderKeys,
     });
     visibleHoldUntil = result.nextHoldUntil;
     // In revealed state, poll detecting !show means user moved away past grace.
@@ -643,7 +701,15 @@ module.exports = function initSessionHud(ctx) {
     ringWindow.webContents.send("quota-ring:snapshot", {
       accountQuota: Array.isArray(snapshot.accountQuota) ? snapshot.accountQuota : [],
       quotaAgentIcons: snapshot.quotaAgentIcons || {},
+      // Keep the persisted mode contract for the general renderer;
+      // simpleRemaining below deliberately forces this tailored Codex
+      // coin to display the remaining percentage.
       displayMode: ctx.quotaRingDisplayMode === "remaining" ? "remaining" : "used",
+      providerKeys: Array.isArray(ctx.quotaRingProviderKeys)
+        ? ctx.quotaRingProviderKeys
+        : undefined,
+      simpleRemaining: true,
+      quotaStatus: getQuotaRingStatus(),
       side,
     });
   }
@@ -744,7 +810,11 @@ module.exports = function initSessionHud(ctx) {
 
   function computeRingBounds(snapshot, scale = getTextScale(), avoidRects = []) {
     if (!ctx.win || ctx.win.isDestroyed()) return null;
-    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false);
+    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false, {
+      providerKeys: ctx.quotaRingProviderKeys,
+      showPlaceholder: true,
+      quotaStatus: getQuotaRingStatus(),
+    });
     if (coinCount <= 0) return null;
     const petBounds = typeof ctx.getPetWindowBounds === "function" ? ctx.getPetWindowBounds() : null;
     if (!petBounds) return null;
@@ -877,7 +947,7 @@ module.exports = function initSessionHud(ctx) {
   }
 
   function syncQuotaRing(snapshot, scale, hudContentBounds, options = {}) {
-    const ring = shouldShow(snapshot)
+    const ring = shouldShowQuotaRing(snapshot)
       ? computeRingBounds(snapshot, scale, collectRingAvoidRects(hudContentBounds))
       : null;
     if (!ring) {
@@ -1017,6 +1087,7 @@ module.exports.__test = {
   getHudWidthScale,
   computeHudOuterWidth,
   evaluateBaseEligible,
+  evaluateQuotaRingVisible,
   evaluateShouldShow,
   pointInExpandedRect,
   computeAutoHideHotZone,

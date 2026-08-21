@@ -83,6 +83,7 @@ function createHarness(overrides = {}) {
       calls.push(["clearSessionAutomationGrant", payload]);
       return { status: "applied" };
     }),
+    refreshCodexQuota: overrides.refreshCodexQuota,
   });
   return { ipcMain, runtime, calls };
 }
@@ -162,6 +163,18 @@ test("session IPC delegates dashboard and HUD behavior", async () => {
     ["openSessionFolder", "folder-session"],
     ["openSessionFolder", "hud-folder-session"],
   ]);
+});
+
+test("quota-ring refresh IPC delegates a best-effort Codex refresh", () => {
+  const calls = [];
+  const { ipcMain } = createHarness({
+    refreshCodexQuota: () => {
+      calls.push("refresh");
+      return Promise.resolve(null);
+    },
+  });
+  ipcMain.send("quota-ring:refresh");
+  assert.deepStrictEqual(calls, ["refresh"]);
 });
 
 test("dashboard and HUD open-folder IPC accept only a sessionId string", async () => {

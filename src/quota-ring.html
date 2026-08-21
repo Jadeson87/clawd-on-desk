@@ -75,8 +75,10 @@
   --id-inner: #60a5fa;
   --id-claude-outer: #2dd4bf;
   --id-claude-inner: #60a5fa;
-  --id-codex-outer: #a78bfa;
-  --id-codex-inner: #22d3ee;
+  /* Codex uses a clear blue/teal pair. Purple was too close to the old
+     Spark treatment and disappeared against the user's light wallpaper. */
+  --id-codex-outer: #0ea5e9;
+  --id-codex-inner: #10b981;
   --id-antigravity-outer: #38bdf8;
   /* Indigo, not the obvious green: under deuteranopia a healthy green collapses
      onto the alert red (ΔE2000 ≈ 7 for #4ade80 vs #f87171 — and ≈ 10 for the
@@ -126,25 +128,41 @@ body { padding: 6px 6px 8px; }
   align-items: center;
   gap: 6px;
   cursor: pointer;
+  /* A dark translucent badge plus a crisp border keeps the number readable
+     over both white wallpaper and busy artwork without changing the orbit's
+     measured footprint. */
+  background: rgba(17, 24, 39, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.48);
+  border-radius: 8px;
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.55);
 }
 .cluster.side-right .coin-row { flex-direction: row-reverse; }
 
 .readout {
-  width: 44px;
+  /* Mirrors quota-ring-geometry.js READOUT_W. The compact Codex line can be
+     as wide as "7d · 갱신 지연 6분" without clipping on either side. */
+  width: 112px;
   display: flex;
   flex-direction: column;
-  /* Three lines (percent, window, optional source) must stay inside the 26px
-     coin row; geometry uses that exact row height for window sizing. */
+  /* Full mode has percent/window/source; compact mode has percent/reset. */
   line-height: 1;
 }
 .cluster.side-left .readout { align-items: flex-end; text-align: right; }
 .cluster.side-right .readout { align-items: flex-start; text-align: left; }
 .readout .pct {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 800;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
-  text-shadow: var(--halo);
+  letter-spacing: -0.02em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+.readout .reset {
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--ink-soft);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+  white-space: nowrap;
 }
 .readout .win {
   font-size: 8.5px;
@@ -163,6 +181,12 @@ body { padding: 6px 6px 8px; }
 }
 .coin-row.is-reset .readout .pct { color: var(--ink-soft); }
 .coin-row.is-stale { opacity: 0.72; }
+.coin-row.quota-delayed {
+  border-color: rgba(245, 158, 11, 0.82);
+}
+.coin-row.quota-offline {
+  border-color: rgba(245, 158, 11, 0.65);
+}
 
 .coin { width: 26px; height: 26px; flex: 0 0 auto; filter: var(--coin-shadow); }
 /* Each ring resolves its identity hue ONCE into --ring-id; the fill paints it

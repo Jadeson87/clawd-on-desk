@@ -1764,3 +1764,53 @@ describe("updater #329 background scheduler", () => {
     assert.strictEqual(requestHeaders[1]["If-None-Match"], '"abc123"');
   });
 });
+
+describe("custom Codex build updater protection", () => {
+  beforeEach(() => {
+    mock.restoreAll();
+    delete require.cache[require.resolve("../src/updater")];
+    initUpdater = require("../src/updater");
+  });
+
+  it("blocks scheduler, manual lookup, electron-updater setup, and ARM64 prompt without official calls", async () => {
+    let httpsCalls = 0;
+    let factoryCalls = 0;
+    let shellCalls = 0;
+    const bubbles = [];
+    const updater = initUpdater(makeCtx({
+      buildIdentity: {
+        id: "clawd-on-desk-codex",
+        channel: "codex",
+        updatePolicy: "protected",
+      },
+      t: (key) => ({
+        customBuildUpdateProtected: "Custom build updates are protected",
+        customBuildUpdateProtectedMsg: "Protected from the official update feed.",
+      }[key] || key),
+      showUpdateBubble: (payload) => { bubbles.push(payload); },
+    }), makeDeps({
+      platform: "win32",
+      arch: "x64",
+      runningUnderARM64Translation: true,
+      httpsGetImpl: () => { httpsCalls++; throw new Error("official network must not be called"); },
+      shell: { openExternal: () => { shellCalls++; } },
+      autoUpdaterFactory: () => { factoryCalls++; throw new Error("autoUpdater must not load"); },
+    }));
+
+    updater.setupAutoUpdater();
+    updater.startUpdateScheduler();
+    const discovered = await updater.quietDiscover();
+    const checked = await updater.checkForUpdates(true);
+    await updater.handlePendingVersion("v9.9.9", { tag_name: "v9.9.9" });
+
+    assert.equal(discovered.status, "protected");
+    assert.equal(checked.state, "protected");
+    assert.match(checked.message, /Protected/);
+    assert.equal(updater.isSchedulerRunning(), false);
+    assert.equal(httpsCalls, 0);
+    assert.equal(factoryCalls, 0);
+    assert.equal(shellCalls, 0);
+    assert.equal(bubbles.length, 1, "only the manual check gets an informational result");
+    assert.equal(bubbles[0].mode, "protected");
+  });
+});

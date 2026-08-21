@@ -382,14 +382,23 @@ function handleStatePost(req, res, options) {
       // model as the session cards' host grouping: machines the user
       // deployed Clawd hooks to. The store shape-sanitizes the label.
       const acceptedClaudeQuota = localClaudeStatuslineMetadataAllowed ? claudeQuota : null;
+      // The local App Server is authoritative for this desktop's general
+      // Codex value, but remote profiles still need their independent
+      // Dashboard quota feeds. Never let the local gate erase remote data.
+      const ignoreLocalCodexQuotaTelemetry = ctx.ignoreCodexQuotaTelemetry === true
+        && trustedProfileId === "local";
+      const acceptedCodexQuota = ignoreLocalCodexQuotaTelemetry ? null : codexQuota;
+      const acceptedCodexSparkQuota = ignoreLocalCodexQuotaTelemetry
+        ? null
+        : codexSparkQuota;
       if (typeof ctx.updateAccountQuota === "function"
-        && (antigravityQuota || acceptedClaudeQuota || codexQuota || codexSparkQuota)) {
+        && (antigravityQuota || acceptedClaudeQuota || acceptedCodexQuota || acceptedCodexSparkQuota)) {
         const quotaSource = trustedProfileId === "local" ? host : `remote:${trustedProfileId}`;
         ctx.updateAccountQuota(quotaSource, {
           antigravityQuota,
           claudeQuota: acceptedClaudeQuota,
-          codexQuota,
-          ...(codexSparkQuota ? { codexSparkQuota } : {}),
+          codexQuota: acceptedCodexQuota,
+          ...(acceptedCodexSparkQuota ? { codexSparkQuota: acceptedCodexSparkQuota } : {}),
           ...(trustedProfileId === "local" ? {} : { displayHost: host }),
         });
       }

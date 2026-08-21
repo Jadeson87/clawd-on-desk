@@ -4,6 +4,7 @@ const path = require("path");
 const fs = require("fs");
 const electron = require("electron");
 const { redactSecrets } = require("./secret-redact");
+const { getConfiguredForkFeed, isCustomBuildProtected } = require("./build-identity");
 
 const RELEASES_LATEST_URL = "https://github.com/rullerzhou-afk/clawd-on-desk/releases/latest";
 const DEPENDENCY_INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -229,6 +230,16 @@ function initUpdater(ctx, deps = {}) {
   const runtimePlatform = deps.platform || process.platform;
   const runtimeArch = deps.arch || process.arch;
   const isMac = runtimePlatform === "darwin";
+  // The normal unit-test/development construction leaves buildIdentity unset
+  // and keeps the upstream updater contract intact. Packaged custom builds
+  // pass the durable identity from main.js; that identity is checked before
+  // every network, electron-updater, Git, and ARM64 path below.
+  const buildIdentity = deps.buildIdentity || (ctx && ctx.buildIdentity) || null;
+  const configuredForkFeed = getConfiguredForkFeed(buildIdentity);
+  const customBuildProtected = !!buildIdentity && isCustomBuildProtected(buildIdentity);
+  const releasesLatestUrl = configuredForkFeed
+    ? configuredForkFeed.latestUrl
+    : RELEASES_LATEST_URL;
 
   let updateStatus = "idle";
   let updateCheckSnapshot = Object.freeze({ state: "idle" });
@@ -252,6 +263,39 @@ function initUpdater(ctx, deps = {}) {
   let pendingUpdateRelease = null;
   let pendingPromptDeferred = null;
 
+  function customBuildProtectionMessage() {
+    return t(
+      "customBuildUpdateProtectedMsg",
+      "This custom Codex build is protected from the official Clawd update feed. Configure a personal fork feed before enabling updates."
+    );
+  }
+
+  function protectedUpdateSnapshot({ manual = false } = {}) {
+    clearActiveCheck();
+    clearOverlay();
+    const snapshot = publishUpdateCheckSnapshot("protected", {
+      message: customBuildProtectionMessage(),
+    });
+    rebuildMenus();
+    if (manual) {
+      void showInfoBubble(
+        "protected",
+        t("customBuildUpdateProtected", "Custom build updates are protected"),
+        snapshot.message,
+        {
+          actions: [{
+            id: "dismiss",
+            label: t("dismiss", "Dismiss"),
+            variant: "secondary",
+          }],
+          defaultAction: "dismiss",
+          requireAction: true,
+        }
+      );
+    }
+    return snapshot;
+  }
+
   function cloneUpdateCheckSnapshot() {
     return {
       ...updateCheckSnapshot,
@@ -263,6 +307,7 @@ function initUpdater(ctx, deps = {}) {
     updateStatus = stateName;
     const next = { state: stateName };
     if (details.version) next.version = String(details.version);
+    if (details.message) next.message = String(details.message);
     if (details.error) next.error = { ...details.error };
     updateCheckSnapshot = Object.freeze(next);
     if (typeof ctx.onUpdateCheckStatusChanged === "function") {
@@ -676,7 +721,7 @@ function initUpdater(ctx, deps = {}) {
   function extractLatestRedirectTag(location) {
     if (!location) return "";
     try {
-      const url = new URL(String(location), RELEASES_LATEST_URL);
+      const url = new URL(String(location), releasesLatestUrl);
       const match = /\/releases\/tag\/([^/?#]+)\/?$/.exec(url.pathname);
       return match ? decodeURIComponent(match[1]) : "";
     } catch {
@@ -686,9 +731,10 @@ function initUpdater(ctx, deps = {}) {
 
   function fetchLatestReleaseViaRedirect() {
     return new Promise((resolve, reject) => {
+      const latestUrl = new URL(releasesLatestUrl);
       const req = httpsGet({
-        hostname: "github.com",
-        path: "/rullerzhou-afk/clawd-on-desk/releases/latest",
+        hostname: latestUrl.hostname,
+        path: `${latestUrl.pathname}${latestUrl.search}`,
         headers: {
           "User-Agent": "Clawd-on-Desk",
           Accept: "text/html,*/*",
@@ -723,9 +769,12 @@ function initUpdater(ctx, deps = {}) {
     return new Promise((resolve, reject) => {
       const headers = { "User-Agent": "Clawd-on-Desk" };
       if (lastReleaseEtag) headers["If-None-Match"] = lastReleaseEtag;
+      const apiUrl = configuredForkFeed
+        ? new URL(`https://api.github.com/repos/${encodeURIComponent(configuredForkFeed.owner)}/${encodeURIComponent(configuredForkFeed.repo)}/releases/latest`)
+        : new URL("https://api.github.com/repos/rullerzhou-afk/clawd-on-desk/releases/latest");
       const req = httpsGet({
-        hostname: "api.github.com",
-        path: "/repos/rullerzhou-afk/clawd-on-desk/releases/latest",
+        hostname: apiUrl.hostname,
+        path: `${apiUrl.pathname}${apiUrl.search}`,
         headers,
       }, (res) => {
         // 304 Not Modified — drain and serve the cached release.
@@ -791,6 +840,13 @@ function initUpdater(ctx, deps = {}) {
   // 'manual', intent: 'download' }) to re-establish the electron-updater
   // event context.
   async function quietDiscover() {
+    if (customBuildProtected) {
+      log("quietDiscover: skip — custom build update protection is enabled");
+      return {
+        status: "protected",
+        message: customBuildProtectionMessage(),
+      };
+    }
     try {
       const release = await fetchLatestRelease();
       const version = release && release.tag_name;
@@ -828,6 +884,10 @@ function initUpdater(ctx, deps = {}) {
   //          only; do NOT pollute the dedupe store with a dismissal the
   //          user never made.
   async function handlePendingVersion(version, release, promptCtx = { trigger: "scheduled" }) {
+    if (customBuildProtected) {
+      log("handlePendingVersion: skip — custom build update protection is enabled");
+      return protectedUpdateSnapshot({ manual: false });
+    }
     if (!version) return;
     const displayVersion = formatVersionForMessage(version);
 
@@ -899,15 +959,30 @@ function initUpdater(ctx, deps = {}) {
   }
 
   function getAutoUpdater() {
+    if (customBuildProtected) {
+      log("getAutoUpdater: skip — custom build update protection is enabled");
+      return null;
+    }
     if (autoUpdaterInstance) return autoUpdaterInstance;
     try {
       autoUpdaterInstance = deps.autoUpdaterFactory
         ? deps.autoUpdaterFactory()
         : require("electron-updater").autoUpdater;
+      if (configuredForkFeed) {
+        if (!autoUpdaterInstance || typeof autoUpdaterInstance.setFeedURL !== "function") {
+          throw new Error("Configured fork update feed is unavailable");
+        }
+        autoUpdaterInstance.setFeedURL({
+          provider: "github",
+          owner: configuredForkFeed.owner,
+          repo: configuredForkFeed.repo,
+        });
+      }
       autoUpdaterInstance.autoDownload = false;
       autoUpdaterInstance.autoInstallOnAppQuit = true;
       return autoUpdaterInstance;
     } catch (err) {
+      autoUpdaterInstance = null;
       log(`ERROR: electron-updater load failed: ${err.message}`);
       return null;
     }
@@ -970,6 +1045,11 @@ function initUpdater(ctx, deps = {}) {
   }
 
   async function maybePromptNativeArm64Installer(release, { manual = false, currentVersion = app.getVersion() } = {}) {
+    if (customBuildProtected) {
+      log("Native ARM64 prompt skipped — custom build update protection is enabled");
+      if (manual) protectedUpdateSnapshot({ manual: true });
+      return false;
+    }
     if (!isRunningX64OnWindowsArm64()) return false;
     if (!manual && (nativeArm64PromptDismissed || isSilentMode())) return false;
     if (!manual && (activeCheck || updateStatus !== "idle")) return false;
@@ -1007,7 +1087,7 @@ function initUpdater(ctx, deps = {}) {
     if (promptToken !== nativeArm64PromptToken) return true;
 
     if (action === "primary") {
-      shell.openExternal(asset.browser_download_url || RELEASES_LATEST_URL);
+      shell.openExternal(asset.browser_download_url || releasesLatestUrl);
       publishUpdateCheckSnapshot("idle");
       clearActiveCheck();
       rebuildMenus();
@@ -1208,6 +1288,10 @@ function initUpdater(ctx, deps = {}) {
   }
 
   function startUpdateScheduler() {
+    if (customBuildProtected) {
+      log("scheduler: skip — custom build update protection is enabled");
+      return;
+    }
     // Primary guard: only packaged builds. !app.isPackaged covers the
     // zip-source-drop / mid-build-artifacts case that getRepoRoot() misses.
     if (!app.isPackaged) {
@@ -1242,6 +1326,10 @@ function initUpdater(ctx, deps = {}) {
   }
 
   function setupAutoUpdater() {
+    if (customBuildProtected) {
+      log("setupAutoUpdater: skip — custom build update protection is enabled");
+      return;
+    }
     if (isRunningX64OnWindowsArm64()) {
       Promise.resolve()
         .then(fetchLatestRelease)
@@ -1270,7 +1358,7 @@ function initUpdater(ctx, deps = {}) {
 
       const onPrimary = async () => {
         if (isMac) {
-          shell.openExternal(RELEASES_LATEST_URL);
+          shell.openExternal(releasesLatestUrl);
           publishUpdateCheckSnapshot("idle");
           clearActiveCheck();
           rebuildMenus();
@@ -1389,6 +1477,10 @@ function initUpdater(ctx, deps = {}) {
   }
 
   async function checkForUpdates(arg = true) {
+    const protectedOpts = normalizeCheckOpts(arg);
+    if (customBuildProtected) {
+      return protectedUpdateSnapshot({ manual: protectedOpts.trigger === "manual" });
+    }
     const hasActiveAvailableFlow = updateStatus === "available" && !!activeCheck;
     if (["checking", "downloading", "ready"].includes(updateStatus) || hasActiveAvailableFlow) {
       log(`Check skipped: already ${updateStatus}`);
